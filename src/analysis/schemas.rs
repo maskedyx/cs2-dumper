@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::CStr;
 
 use anyhow::{Result, bail};
 
@@ -290,9 +289,14 @@ fn read_type_scopes(
         let type_scope_ptr = type_scopes.element(mem, i as _)?;
         let type_scope = mem.read_ptr(type_scope_ptr).data_part()?;
 
-        let module_name = unsafe { CStr::from_ptr(type_scope.name.as_ptr()) }
-            .to_string_lossy()
-            .to_string();
+        let name_bytes = unsafe {
+            std::slice::from_raw_parts(type_scope.name.as_ptr().cast::<u8>(), type_scope.name.len())
+        };
+        let name_end = name_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_bytes.len());
+        let module_name = String::from_utf8_lossy(&name_bytes[..name_end]).into_owned();
 
         let classes: Vec<_> = type_scope
             .class_bindings

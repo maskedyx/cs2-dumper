@@ -35,7 +35,7 @@ impl<'a> Item<'a> {
             "json" => self.write_json(fmt),
             "rs" => self.write_rs(fmt),
             "zig" => self.write_zig(fmt),
-            _ => unimplemented!(),
+            _ => Err(fmt::Error),
         }
     }
 }

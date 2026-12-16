@@ -65,7 +65,7 @@ pub unsafe extern "C" fn cs2dumper_init(
         }
     };
 
-    let result: Result<AnalysisResult> = (|| {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<AnalysisResult> {
         // Parse optional connector args.
         // SAFETY: caller guarantees `connector_args` is a valid C string or NULL.
         let args: ConnectorArgs = if connector_args.is_null() {
@@ -115,17 +115,18 @@ pub unsafe extern "C" fn cs2dumper_init(
 
         let mut process = os.process_by_name(&process_name)?;
         analysis::analyze_all(&mut process)
-    })();
+    }));
 
-    match result {
-        Ok(state) => match DUMPER_STATE.lock() {
+    match outcome {
+        Ok(Ok(state)) => match DUMPER_STATE.lock() {
             Ok(mut lock) => {
                 *lock = Some(state);
                 1
             }
             Err(_) => 0,
         },
-        Err(_) => 0,
+        // Never allow a Rust panic to unwind across the C ABI.
+        _ => 0,
     }
 }
 
@@ -163,10 +164,10 @@ pub unsafe extern "C" fn cs2dumper_get_offset(
     }
 }
 
-/// Looks up a button state address by button name.
+/// Looks up a button state RVA (relative to client.dll) by button name.
 ///
-/// Returns the in-process virtual address, or `0` if not found or if
-/// [`cs2dumper_init`] has not been called successfully.
+/// Returns the RVA, or `0` if not found or if [`cs2dumper_init`] has not been
+/// called successfully.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cs2dumper_get_button(button_name: *const c_char) -> u64 {
     if button_name.is_null() {
@@ -189,10 +190,11 @@ pub unsafe extern "C" fn cs2dumper_get_button(button_name: *const c_char) -> u64
     }
 }
 
-/// Looks up an interface address by module and interface name.
+/// Looks up an interface RVA (relative to its module) by module and interface
+/// name.
 ///
-/// Returns the in-process virtual address, or `0` if not found or if
-/// [`cs2dumper_init`] has not been called successfully.
+/// Returns the RVA, or `0` if not found or if [`cs2dumper_init`] has not been
+/// called successfully.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cs2dumper_get_interface(
     module_name: *const c_char,
@@ -255,8 +257,7 @@ pub unsafe extern "C" fn cs2dumper_get_schema_field_offset(
         Ok(lock) => lock
             .as_ref()
             .and_then(|s| s.schemas.get(module))
-            .and_then(|(classes, _)| classes.iter().find(|c| c.name == class))
-            .and_then(|c| c.fields.iter().find(|f| f.name == field))
+            .and_then(|(classes, _)| find_schema_field(classes, class, field))
             .map(|f| f.offset)
             .unwrap_or(i32::MIN),
         Err(_) => i32::MIN,
@@ -281,30 +282,35 @@ pub unsafe extern "C" fn cs2dumper_get_schema_field_offset(
 /// ```
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cs2dumper_dump_json() -> *mut c_char {
-    let lock = match DUMPER_STATE.lock() {
-        Ok(l) => l,
-        Err(_) => return std::ptr::null_mut(),
-    };
+    match std::panic::catch_unwind(|| {
+        let lock = match DUMPER_STATE.lock() {
+            Ok(l) => l,
+            Err(_) => return std::ptr::null_mut(),
+        };
 
-    let state = match lock.as_ref() {
-        Some(s) => s,
-        None => return std::ptr::null_mut(),
-    };
+        let state = match lock.as_ref() {
+            Some(s) => s,
+            None => return std::ptr::null_mut(),
+        };
 
-    let schemas_json = build_schemas_json(&state.schemas);
+        let schemas_json = build_schemas_json(&state.schemas);
 
-    let json = match serde_json::to_string_pretty(&serde_json::json!({
-        "buttons":    { "client.dll": &state.buttons },
-        "interfaces": &state.interfaces,
-        "offsets":    &state.offsets,
-        "schemas":    schemas_json,
-    })) {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
+        let json = match serde_json::to_string_pretty(&serde_json::json!({
+            "buttons":    { "client.dll": &state.buttons },
+            "interfaces": &state.interfaces,
+            "offsets":    &state.offsets,
+            "schemas":    schemas_json,
+        })) {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
 
-    match CString::new(json) {
-        Ok(cs) => cs.into_raw(),
+        match CString::new(json) {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }) {
+        Ok(ptr) => ptr,
         Err(_) => std::ptr::null_mut(),
     }
 }
@@ -335,6 +341,26 @@ pub extern "C" fn cs2dumper_free() {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+fn find_schema_field<'a>(
+    classes: &'a [analysis::Class],
+    class_name: &str,
+    field_name: &str,
+) -> Option<&'a analysis::ClassField> {
+    let mut current = class_name;
+
+    for _ in 0..64 {
+        let class = classes.iter().find(|c| c.name == current)?;
+
+        if let Some(field) = class.fields.iter().find(|f| f.name == field_name) {
+            return Some(field);
+        }
+
+        current = class.parent_name.as_deref()?;
+    }
+
+    None
+}
+
 fn build_schemas_json(schemas: &analysis::SchemaMap) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for (module, (classes, enums)) in schemas {
@@ -347,4 +373,55 @@ fn build_schemas_json(schemas: &analysis::SchemaMap) -> serde_json::Value {
         );
     }
     serde_json::Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_schema_field;
+    use crate::analysis::{Class, ClassField};
+
+    fn class(name: &str, parent: Option<&str>, fields: &[(&str, i32)]) -> Class {
+        Class {
+            name: name.to_string(),
+            module_name: "client.dll".to_string(),
+            parent_name: parent.map(str::to_string),
+            metadata: Vec::new(),
+            fields: fields
+                .iter()
+                .map(|&(name, offset)| ClassField {
+                    name: name.to_string(),
+                    type_name: String::new(),
+                    offset,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn resolves_inherited_schema_field() {
+        let classes = [
+            class("Base", None, &[("m_baseField", 0x10)]),
+            class("Derived", Some("Base"), &[("m_ownField", 0x20)]),
+        ];
+
+        assert_eq!(
+            find_schema_field(&classes, "Derived", "m_ownField").map(|f| f.offset),
+            Some(0x20)
+        );
+        assert_eq!(
+            find_schema_field(&classes, "Derived", "m_baseField").map(|f| f.offset),
+            Some(0x10)
+        );
+        assert!(find_schema_field(&classes, "Derived", "m_missing").is_none());
+    }
+
+    #[test]
+    fn handles_cyclic_parent_chain() {
+        let classes = [
+            class("A", Some("B"), &[]),
+            class("B", Some("A"), &[]),
+        ];
+
+        assert!(find_schema_field(&classes, "A", "m_missing").is_none());
+    }
 }

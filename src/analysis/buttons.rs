@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Result, bail};
 
@@ -44,8 +44,14 @@ fn read_buttons(
     let mut result = ButtonMap::new();
 
     let mut button_ptr = Pointer64::<KeyButton>::from(list_head);
+    let mut seen = HashSet::new();
 
     while !button_ptr.is_null() {
+        // Guard against cyclic or corrupt linked lists in the target process.
+        if !seen.insert(button_ptr.address().to_umem()) || seen.len() > 100_000 {
+            break;
+        }
+
         let button = mem.read_ptr(button_ptr).data_part()?;
         let name = mem.read_utf8_lossy(button.name.address(), 32).data_part()?;
 

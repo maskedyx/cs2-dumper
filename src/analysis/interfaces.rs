@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 
@@ -58,9 +58,21 @@ fn read_interfaces(
     let mut result = BTreeMap::new();
 
     let mut reg_ptr = Pointer64::<InterfaceReg>::from(list_head);
+    let mut seen = HashSet::new();
 
     while !reg_ptr.is_null() {
+        // Guard against cyclic or corrupt linked lists in the target process.
+        if !seen.insert(reg_ptr.address().to_umem()) || seen.len() > 100_000 {
+            break;
+        }
+
         let reg = mem.read_ptr(reg_ptr).data_part()?;
+
+        if reg.create_fn.is_null() {
+            reg_ptr = reg.next;
+            continue;
+        }
+
         let name = mem.read_utf8_lossy(reg.name.address(), 128).data_part()?;
 
         let instance_addr = address::resolve_rip(mem, reg.create_fn.address())?;

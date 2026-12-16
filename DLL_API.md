@@ -60,16 +60,16 @@ int64_t cs2dumper_get_offset(const char* module_name,
                               const char* offset_name);
 
 /**
- * Return the in-process address of a named button's state field.
+ * Return the RVA of a named button's state field relative to client.dll.
  *
- * @return Address on success, 0 if not found / not initialised.
+ * @return RVA on success, 0 if not found / not initialised.
  */
 uint64_t cs2dumper_get_button(const char* button_name);
 
 /**
- * Return the in-process address of a named interface inside a module.
+ * Return the RVA of a named interface inside a module.
  *
- * @return Address on success, 0 if not found / not initialised.
+ * @return RVA on success, 0 if not found / not initialised.
  */
 uint64_t cs2dumper_get_interface(const char* module_name,
                                   const char* interface_name);
@@ -93,9 +93,9 @@ int32_t cs2dumper_get_schema_field_offset(const char* module_name,
  *
  * JSON layout:
  * {
- *   "buttons":    { "client.dll": { "<name>": <address>, … } },
- *   "interfaces": { "<module>":   { "<name>": <address>, … } },
- *   "offsets":    { "<module>":   { "<name>": <rva>,     … } },
+ *   "buttons":    { "client.dll": { "<name>": <rva>, … } },
+ *   "interfaces": { "<module>":   { "<name>": <rva>, … } },
+ *   "offsets":    { "<module>":   { "<name>": <rva>, … } },
  *   "schemas":    { "<module>":   { "classes": […], "enums": […] } }
  * }
  */

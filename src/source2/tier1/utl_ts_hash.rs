@@ -59,14 +59,22 @@ impl<D: Pod, const C: usize, K: Pod> UtlTsHash<D, C, K> {
     }
 
     fn allocated_elements(&self, mem: &mut impl MemoryView) -> Vec<Pointer64<D>> {
-        let used_count = self.entry_mem.blocks_allocated as usize;
+        let used_count = Self::sanitize_count(self.entry_mem.blocks_allocated);
+        if used_count == 0 {
+            return Vec::new();
+        }
 
-        let mut elements = Vec::with_capacity(used_count);
+        let mut elements = Vec::with_capacity(used_count.min(4096));
+        let mut seen = HashSet::new();
 
         for bucket in &self.buckets {
             let mut node_ptr = bucket.first_uncommitted;
 
             while !node_ptr.is_null() {
+                if elements.len() >= used_count || !seen.insert(node_ptr.address().to_umem()) {
+                    break;
+                }
+
                 let node = match mem.read_ptr(node_ptr).data_part() {
                     Ok(n) => n,
                     Err(_) => break,
@@ -74,10 +82,6 @@ impl<D: Pod, const C: usize, K: Pod> UtlTsHash<D, C, K> {
 
                 if !node.data.is_null() {
                     elements.push(node.data);
-                }
-
-                if elements.len() >= used_count {
-                    break;
                 }
 
                 node_ptr = node.next;
@@ -88,15 +92,23 @@ impl<D: Pod, const C: usize, K: Pod> UtlTsHash<D, C, K> {
     }
 
     fn unallocated_elements(&self, mem: &mut impl MemoryView) -> Vec<Pointer64<D>> {
-        let free_count = self.entry_mem.peak_allocated as usize;
+        let free_count = Self::sanitize_count(self.entry_mem.peak_allocated);
+        if free_count == 0 {
+            return Vec::new();
+        }
 
-        let mut elements = Vec::with_capacity(free_count);
+        let mut elements = Vec::with_capacity(free_count.min(4096));
+        let mut seen = HashSet::new();
 
         let mut blob_ptr = Pointer64::<UtlTsHashAllocatedBlob<D>>::from(
             self.entry_mem.free_blocks.head.next.address(),
         );
 
         while !blob_ptr.is_null() {
+            if elements.len() >= free_count || !seen.insert(blob_ptr.address().to_umem()) {
+                break;
+            }
+
             let blob = match mem.read_ptr(blob_ptr).data_part() {
                 Ok(b) => b,
                 Err(_) => break,
@@ -106,14 +118,18 @@ impl<D: Pod, const C: usize, K: Pod> UtlTsHash<D, C, K> {
                 elements.push(blob.data);
             }
 
-            if elements.len() >= free_count {
-                break;
-            }
-
             blob_ptr = blob.next;
         }
 
         elements
+    }
+
+    fn sanitize_count(value: i32) -> usize {
+        if value > 0 {
+            (value as usize).min(1_000_000)
+        } else {
+            0
+        }
     }
 }
 

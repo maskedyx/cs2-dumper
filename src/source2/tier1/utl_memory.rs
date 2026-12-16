@@ -14,7 +14,7 @@ impl<T: Pod> UtlMemory<T> {
     }
 
     pub fn element(&self, mem: &mut impl MemoryView, index: usize) -> Result<T> {
-        if index >= self.count as usize {
+        if self.count <= 0 || index >= self.count as usize {
             return Err(ErrorKind::OutOfBounds.into());
         }
 
